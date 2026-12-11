@@ -7,6 +7,13 @@ name: image
 # The Gas City product cluster deploys these images via GitOps (Flux image automation
 # rolls out the newest sortable tag); the Deployments, routing, and rollout policy live
 # in the infra repo, not here. On push to main this workflow publishes; PRs build-only.
+#
+# Multi-arch: every published tag is an OCI index over linux/amd64 + linux/arm64, so the
+# prerelease Graviton (arm64) node can run it. Each arch builds on its OWN native runner
+# (amd64 on blacksmith-2vcpu-ubuntu-2404, arm64 on blacksmith-2vcpu-ubuntu-2404-arm — the
+# arm64 label gascity/tools CI and bts bdserve-image.yml use), never QEMU: the `build`
+# matrix pushes each arch by digest (no tag), then `merge` assembles the per-variant tag
+# set as an index over both digests. PRs build both arches natively, build-only (no push).
 on:
   push:
     branches: [main]
@@ -20,9 +27,36 @@ concurrency:
   group: image-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  IMAGE: ghcr.io/gascity/gascity-registry
+
 jobs:
-  image:
+  # One shared epoch for both variants' sortable per-build tags (main-<epoch> /
+  # apex-main-<epoch>), minted once so the standalone and apex streams move together.
+  prep:
+    if: github.event_name != 'pull_request'
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      epoch: ${{ steps.epoch.outputs.epoch }}
+    steps:
+      - id: epoch
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+  # Build each (variant x arch) leg on its native runner. On push/dispatch each leg pushes
+  # ONE untagged manifest by digest; the `merge` job then collects the two arch digests of a
+  # variant into the tagged index. On a PR there is nothing to push, so each leg builds its
+  # own arch (type=cacheonly) to validate both amd64 and arm64 — build-only, as before.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - { name: standalone, base: / }
+          - { name: apex, base: /registry/ }
+        platform:
+          - { arch: amd64, runner: blacksmith-2vcpu-ubuntu-2404 }
+          - { arch: arm64, runner: blacksmith-2vcpu-ubuntu-2404-arm }
+    runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
       packages: write
@@ -31,9 +65,10 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      # Push only on branch/dispatch builds; PRs build-only to validate the Dockerfile.
-      # The gascity-registry package is connected to this repo (org.opencontainers.image.source
-      # below), so the per-repo GITHUB_TOKEN (packages: write) publishes it — no PAT.
+      # Push only on branch/dispatch builds; PRs build-only to validate the Dockerfile on
+      # both arches. The gascity-registry package is connected to this repo
+      # (org.opencontainers.image.source label below), so the per-repo GITHUB_TOKEN
+      # (packages: write) publishes it — no PAT.
       - if: github.event_name != 'pull_request'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -41,80 +76,153 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Sortable, immutable per-build tags (main-<epoch> + apex-main-<epoch>) so the Flux
-      # ImagePolicies can auto-pin the newest build by numerical order, like the rest of the fleet.
-      - id: epoch
-        if: github.event_name != 'pull_request'
-        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+      # Labels only (keeps org.opencontainers.image.source on each pushed manifest, which is
+      # what links the GHCR package to this repo so GITHUB_TOKEN may write it). The tags are
+      # applied later by the merge job, on the assembled index.
       - id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ghcr.io/gascity/gascity-registry
-          tags: |
-            type=raw,value=main,enable={{is_default_branch}}
-            type=sha,format=long,enable={{is_default_branch}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=main-${{ steps.epoch.outputs.epoch }},enable={{is_default_branch}}
+          images: ${{ env.IMAGE }}
 
       - id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          # metadata-action sets org.opencontainers.image.source=<this repo>, which
-          # links the GHCR package to the repo so the per-repo GITHUB_TOKEN can write it.
+          platforms: linux/${{ matrix.platform.arch }}
+          # REGISTRY_WEB_BASE=/ is the standalone registry.gascity.com build; /registry/ is the
+          # apex-panel build whose dist emits /registry/assets/* (the Dockerfile's grep guard
+          # fails the build if a dropped build-arg leaves it unprefixed — the asset-escape bug).
+          build-args: |
+            REGISTRY_WEB_BASE=${{ matrix.variant.base }}
           labels: ${{ steps.meta.outputs.labels }}
           # The Dockerfile installs @gascity/* from GitHub Packages (.npmrc reads
           # ${NODE_AUTH_TOKEN}); pass the token as a BuildKit secret, never a layer.
-          # REGISTRY_WEB_BASE defaults to "/" (the standalone registry.gascity.com build).
           secrets: |
             gh_token=${{ secrets.GITHUB_TOKEN }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # Per-(variant,arch) cache scope so the four legs never clobber each other's cache.
+          cache-from: type=gha,scope=${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+          # Non-PR: push this arch as an untagged, canonical-named manifest by digest, which
+          # merge then references. PR: just build (and warm the cache) to validate the arch.
+          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
 
-      # Surface the immutable digest so a human can pin it in the infra deploy PR.
-      - if: github.event_name != 'pull_request'
-        name: Pinnable digest (standalone)
+      # Hand each leg's digest to the merge job as an empty file named for the digest.
+      - name: Export digest
+        if: github.event_name != 'pull_request'
         run: |
-          echo "STANDALONE (registry.gascity.com) — pin in registry.yaml (registry):" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "image: ghcr.io/gascity/gascity-registry@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${RUNNER_TEMP}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: digests-${{ matrix.variant.name }}-${{ matrix.platform.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assemble each variant's tagged OCI index over its two arch digests. One job, two
+  # variants: the tag sets are kept byte-for-byte as the single-arch workflow minted them
+  # (metadata-action), only now over a multi-arch index. imagetools create re-tags only
+  # (no rebuild), so the digests the arch legs pushed are exactly what ships.
+  merge:
+    if: github.event_name != 'pull_request'
+    needs: [prep, build]
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download standalone arch digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/digests-standalone
+          pattern: digests-standalone-*
+          merge-multiple: true
+
+      - name: Download apex arch digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/digests-apex
+          pattern: digests-apex-*
+          merge-multiple: true
+
+      # Sortable, immutable per-build tags (main-<epoch>) so the Flux ImagePolicies can
+      # auto-pin the newest build by numerical order, like the rest of the fleet. Unchanged
+      # from the single-arch workflow.
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=main,enable={{is_default_branch}}
+            type=sha,format=long,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=main-${{ needs.prep.outputs.epoch }},enable={{is_default_branch}}
+
+      - name: Create + push standalone index
+        working-directory: ${{ runner.temp }}/digests-standalone
+        env:
+          TAGS_JSON: ${{ steps.meta.outputs.json }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$TAGS_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Pinnable digest (standalone)
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "${IMAGE}:main" --format '{{.Manifest.Digest}}')"
+          {
+            echo "STANDALONE (registry.gascity.com) — pin in registry.yaml (registry):"
+            echo '```'
+            echo "image: ${IMAGE}@${digest}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # --- Apex panel variant: same Dockerfile, REGISTRY_WEB_BASE=/registry/ so the dist
       # emits /registry/assets/* and the server derives mountBase=/registry (cookie Path,
       # OIDC redirect_uri, GH callback all become /registry-prefixed). Framed same-origin at
-      # works.gascity.com/registry/. The Dockerfile's grep guard fails the build if the apex
-      # assets weren't actually prefixed (catches a dropped build-arg = the asset-escape bug).
+      # works.gascity.com/registry/. Tags unchanged from the single-arch workflow.
       - id: apex-meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ghcr.io/gascity/gascity-registry
+          images: ${{ env.IMAGE }}
           tags: |
             type=raw,value=apex-main,enable={{is_default_branch}}
             type=sha,prefix=apex-sha-,format=long,enable={{is_default_branch}}
             type=raw,value=apex-latest,enable={{is_default_branch}}
-            type=raw,value=apex-main-${{ steps.epoch.outputs.epoch }},enable={{is_default_branch}}
+            type=raw,value=apex-main-${{ needs.prep.outputs.epoch }},enable={{is_default_branch}}
 
-      - id: apex-build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
-        with:
-          context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          build-args: |
-            REGISTRY_WEB_BASE=/registry/
-          tags: ${{ steps.apex-meta.outputs.tags }}
-          labels: ${{ steps.apex-meta.outputs.labels }}
-          secrets: |
-            gh_token=${{ secrets.GITHUB_TOKEN }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - if: github.event_name != 'pull_request'
-        name: Pinnable digest (apex)
+      - name: Create + push apex index
+        working-directory: ${{ runner.temp }}/digests-apex
+        env:
+          TAGS_JSON: ${{ steps.apex-meta.outputs.json }}
         run: |
-          echo "APEX (works.gascity.com/registry/) — pin in registry.yaml (registry-apex):" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "image: ghcr.io/gascity/gascity-registry@${{ steps.apex-build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$TAGS_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Pinnable digest (apex)
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect "${IMAGE}:apex-main" --format '{{.Manifest.Digest}}')"
+          {
+            echo "APEX (works.gascity.com/registry/) — pin in registry.yaml (registry-apex):"
+            echo '```'
+            echo "image: ${IMAGE}@${digest}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
