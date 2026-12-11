@@ -80,7 +80,7 @@ jobs:
       # what links the GHCR package to this repo so GITHUB_TOKEN may write it). The tags are
       # applied later by the merge job, on the assembled index.
       - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
 
@@ -197,7 +197,7 @@ jobs:
       # OIDC redirect_uri, GH callback all become /registry-prefixed). Framed same-origin at
       # works.gascity.com/registry/. Tags unchanged from the single-arch workflow.
       - id: apex-meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           tags: |
