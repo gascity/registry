@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Stage 1: build the gc binary used for publish request validation.
-FROM golang:1.26.10-alpine@sha256:27f2d3b83cfc5803c8078f8e730af0f7c431bf067afaec8f60a36fb763187cba AS gc-build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS gc-build
 WORKDIR /src/gascity
 # gascity v1.3.3 — includes `gc … --dev-auth` (#3343), which the CLI e2e + manual-testing
 # doc rely on. The previous pin predated that flag. Bump in lockstep with the CLI contract.
