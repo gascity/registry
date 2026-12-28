@@ -13,7 +13,7 @@ RUN set -eux; \
   /out/gc pack release hash --help >/dev/null
 
 # Stage 2: build the website and typecheck the server.
-FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS build
+FROM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS build
 WORKDIR /app
 # .npmrc maps @gascity/* to GitHub Packages + reads ${NODE_AUTH_TOKEN}; pass the
 # token as a BuildKit secret (never baked into a layer).
@@ -36,7 +36,7 @@ RUN if [ "$REGISTRY_WEB_BASE" != "/" ]; then \
     fi
 
 # Stage 3: serve static assets and /api through the Bun BFF.
-FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080
